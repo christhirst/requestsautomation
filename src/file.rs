@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     path::Path,
 };
 
@@ -10,57 +10,54 @@ use polars::{
     prelude::{CsvReader, CsvWriter},
 };
 
-use crate::datapolars::COL_TASK_KEY;
+use crate::{datapolars::COL_TASK_KEY, error::CliError};
 
-pub fn file_header(
-    mut file: File,
-    path: &str,
-    mut out: DataFrame,
-) -> Result<DataFrame, tonic::Status> {
+/// Writes `out` to `file`, including the CSV header only when the file is currently empty.
+///
+/// # Errors
+///
+/// Returns [`CliError::Polars`] if serializing the `DataFrame` to CSV fails.
+pub fn file_header(mut file: File, mut out: DataFrame) -> Result<DataFrame, CliError> {
     if out.height() == 0 {
         return Ok(out);
     }
-    let include_header = std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    let include_header = file.metadata().map_or(true, |m| m.len() == 0);
     CsvWriter::new(&mut file)
         .include_header(include_header)
-        .finish(&mut out)
-        .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
+        .finish(&mut out)?;
     Ok(out)
 }
 
 /// Appends a `DataFrame` to the CSV file at `path`, writing the header only if the file is new or empty.
-pub fn append_tasks_to_csv(path: &str, out: DataFrame) -> Result<(), tonic::Status> {
+///
+/// # Errors
+///
+/// Returns [`CliError::Io`] if opening the file fails or [`CliError::Polars`] if writing CSV fails.
+pub fn append_tasks_to_csv(path: &str, out: DataFrame) -> Result<(), CliError> {
     if out.height() == 0 {
         return Ok(());
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
-    file_header(file, path, out)?;
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    file_header(file, out)?;
     Ok(())
 }
 
 /// Reads all task keys (`Process Instance.Task Details.Key`) from the CSV file at `path`.
-pub fn load_task_keys(path: &str) -> Result<Vec<String>, tonic::Status> {
-    if !Path::new(path).exists() || std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) == 0 {
-        return Ok(vec![]);
+///
+/// # Errors
+///
+/// Returns [`CliError::Polars`] if the CSV cannot be parsed or lacks the task key column.
+pub fn load_task_keys(path: &str) -> Result<Vec<String>, CliError> {
+    if !Path::new(path).exists() || fs::metadata(path).map_or(0, |m| m.len()) == 0 {
+        return Ok(Vec::new());
     }
 
-    let df = CsvReader::from_path(path)
-        .map_err(|e| tonic::Status::new(tonic::Code::NotFound, format!("{e:?}")))?
-        .finish()
-        .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
-
+    let df = CsvReader::from_path(path)?.finish()?;
     if df.height() == 0 {
-        return Ok(vec![]);
+        return Ok(Vec::new());
     }
 
-    let col = df
-        .column(COL_TASK_KEY)
-        .map_err(|e| tonic::Status::new(tonic::Code::InvalidArgument, format!("{e:?}")))?;
-
+    let col = df.column(COL_TASK_KEY)?;
     let keys: Vec<String> = col
         .iter()
         .map(|av| av.to_string().trim_matches('"').to_string())
@@ -70,43 +67,44 @@ pub fn load_task_keys(path: &str) -> Result<Vec<String>, tonic::Status> {
     Ok(keys)
 }
 
-/// Removes the first row from the CSV file at `path` after a task has been processed.
-pub fn pop_first_csv_row(path: &str) -> Result<(), tonic::Status> {
-    if !Path::new(path).exists() || std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) == 0 {
+/// Atomically removes the first row from the CSV file at `path` after a task has been processed.
+///
+/// # Errors
+///
+/// Returns [`CliError::Io`] on filesystem errors, [`CliError::Polars`] on CSV read/write errors,
+/// or [`CliError::Internal`] if the row count exceeds `u32::MAX`.
+pub fn pop_first_csv_row(path: &str) -> Result<(), CliError> {
+    if !Path::new(path).exists() || fs::metadata(path).map_or(0, |m| m.len()) == 0 {
         return Ok(());
     }
 
-    let df = CsvReader::from_path(path)
-        .map_err(|e| tonic::Status::new(tonic::Code::NotFound, format!("{e:?}")))?
-        .finish()
-        .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
-
+    let df = CsvReader::from_path(path)?.finish()?;
     let length = df.height();
-    if length <= 1 {
-        let mut empty_df = df.clear();
-        let mut file = File::create(path)
-            .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
+
+    let mut updated_df = if length <= 1 {
+        df.clear()
+    } else {
+        let remaining = u32::try_from(length - 1)
+            .map_err(|_| CliError::Internal(format!("CSV row count exceeds u32::MAX: {length}")))?;
+        df.lazy().slice(1, remaining).collect()?
+    };
+
+    let tmp_path = format!("{path}.tmp");
+    let write_result = (|| -> Result<(), CliError> {
+        let mut file = File::create(&tmp_path)?;
         CsvWriter::new(&mut file)
             .include_header(true)
-            .finish(&mut empty_df)
-            .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
-        return Ok(());
+            .finish(&mut updated_df)?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
 
-    let mut remaining_df = df
-        .lazy()
-        .slice(1, (length - 1) as u32)
-        .collect()
-        .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
-
-    let mut file = File::create(path)
-        .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
-    CsvWriter::new(&mut file)
-        .include_header(true)
-        .finish(&mut remaining_df)
-        .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
-
-    Ok(())
+    write_result
 }
 
 #[cfg(test)]
@@ -129,7 +127,7 @@ mod tests {
                 vec!["2024-01-02T14:51:04.000", "2024-01-03T14:51:04.000"],
             ),
             Series::new(COL_OBJECT_NAME, vec!["AAccount", "AAccount"]),
-            Series::new(COL_TASK_KEY, vec![622483_i64, 622484_i64]),
+            Series::new(COL_TASK_KEY, vec![622_483_i64, 622_484_i64]),
             Series::new(COL_TASK_NAME, vec!["Update Number", "Update Number"]),
             Series::new(COL_TARGET_USER, vec!["ttuserid", "aauserid"]),
         ])
@@ -147,5 +145,29 @@ mod tests {
         pop_first_csv_row(path).unwrap();
         let keys_after_second_pop = load_task_keys(path).unwrap();
         assert!(keys_after_second_pop.is_empty());
+
+        assert!(!Path::new(&format!("{path}.tmp")).exists());
+    }
+
+    #[test]
+    fn missing_and_empty_csv_return_empty_keys_and_noop_pop() {
+        let missing = "/tmp/requestsautomation_definitely_missing_12345.csv";
+        assert!(load_task_keys(missing).unwrap().is_empty());
+        assert!(pop_first_csv_row(missing).is_ok());
+
+        let temp = NamedTempFile::new("empty_tasks.csv").unwrap();
+        let path = temp.path().to_str().unwrap();
+        assert!(load_task_keys(path).unwrap().is_empty());
+        assert!(pop_first_csv_row(path).is_ok());
+    }
+
+    #[test]
+    fn csv_missing_task_key_column_returns_error() {
+        let temp = NamedTempFile::new("missing_col.csv").unwrap();
+        let path = temp.path().to_str().unwrap();
+        fs::write(path, "OtherCol\nvalue1\n").unwrap();
+
+        let err = load_task_keys(path).unwrap_err();
+        assert!(matches!(err, CliError::Polars(_)));
     }
 }

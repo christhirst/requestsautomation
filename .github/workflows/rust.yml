@@ -20,7 +20,6 @@ permissions:
   contents: read
 
 env:
-  SQLX_OFFLINE: true
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -38,13 +37,16 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build and test code
+      - name: Format, lint, build and test
         run: |
-          cargo check --verbose
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --all-features -- -D warnings
           cargo test --verbose
 
   deploy:

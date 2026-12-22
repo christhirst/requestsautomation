@@ -4,6 +4,11 @@ use crate::{
     types::{Action, ProvActionPayload},
 };
 
+/// Maps a gRPC [`proto::ProvActionRequest`] action code to an OIM [`ProvActionPayload`].
+///
+/// # Errors
+///
+/// Returns [`CliError::InvalidAction`] if the action code is not a recognized variant.
 pub fn action_mapper(req: &proto::ProvActionRequest) -> Result<ProvActionPayload, CliError> {
     let action = Action::try_from(req.action)
         .map_err(|code| CliError::InvalidAction(format!("Unknown action code: {code}")))?;

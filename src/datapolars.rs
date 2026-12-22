@@ -1,6 +1,3 @@
-use crate::error::CliError;
-use crate::model::Task;
-
 use polars::{
     datatypes::{DataType, TimeUnit},
     error::PolarsError,
@@ -14,12 +11,14 @@ use polars::{
 };
 use serde_json::Value;
 
+use crate::error::CliError;
+use crate::model::Task;
+
 pub const COL_CREATION_DATE: &str = "Process Instance.Task Information.Creation Date";
 pub const COL_OBJECT_NAME: &str = "Objects.Name";
 pub const COL_TASK_KEY: &str = "Process Instance.Task Details.Key";
 pub const COL_TASK_NAME: &str = "Process Definition.Tasks.Task Name";
 pub const COL_TARGET_USER: &str = "Process Instance.Task Information.Target User";
-
 
 fn json_value_to_string(val: &Value) -> String {
     match val {
@@ -33,6 +32,10 @@ fn json_value_to_string(val: &Value) -> String {
 
 /// Converts a slice of OIM `Task` objects directly into a Polars `DataFrame`
 /// containing the 5 standard provisioning task columns without extra HTTP calls.
+///
+/// # Errors
+///
+/// Returns [`CliError::Polars`] if constructing the `DataFrame` fails.
 pub fn tasks_to_dataframe(tasks: &[Task]) -> Result<DataFrame, CliError> {
     let cap = tasks.len();
     let mut creation_dates = Vec::with_capacity(cap);
@@ -79,6 +82,10 @@ pub fn tasks_to_dataframe(tasks: &[Task]) -> Result<DataFrame, CliError> {
 
 /// Filters a provisioning task `DataFrame` by object name and task name,
 /// casts the key and creation date columns, and sorts chronologically.
+///
+/// # Errors
+///
+/// Returns [`PolarsError`] if filtering, date parsing, casting, or sorting fails.
 pub fn filter_and_sort_tasks(
     df: DataFrame,
     filter_object: &str,
@@ -92,7 +99,11 @@ pub fn filter_and_sort_tasks(
     let mut lf = df.lazy();
 
     if !filter_object.is_empty() {
-        lf = lf.filter(col(COL_OBJECT_NAME).str().contains(lit(filter_object), false));
+        lf = lf.filter(
+            col(COL_OBJECT_NAME)
+                .str()
+                .contains(lit(filter_object), false),
+        );
     }
 
     if !filter_task.is_empty() {
@@ -121,17 +132,6 @@ pub fn filter_and_sort_tasks(
         .collect()?;
 
     Ok(out)
-}
-
-#[allow(dead_code)]
-pub fn get_data(df: DataFrame, filter1: &str, filter2: &str) -> Result<DataFrame, PolarsError> {
-    filter_and_sort_tasks(df, filter1, filter2, false)
-}
-
-#[allow(dead_code)]
-pub fn pl_vstr_to_selects(df: DataFrame, filter: Vec<&str>) -> Result<DataFrame, PolarsError> {
-    let exprs: Vec<polars::lazy::dsl::Expr> = filter.into_iter().map(col).collect();
-    df.lazy().select(exprs).collect()
 }
 
 #[cfg(test)]
@@ -172,21 +172,21 @@ mod tests {
     fn tasks_to_dataframe_and_sort_chronologically() {
         let tasks = vec![
             sample_task(
-                622485,
+                622_485,
                 "AAccount",
                 "Update Number",
                 "qquserid",
                 "2024-01-04T14:51:04Z",
             ),
             sample_task(
-                622483,
+                622_483,
                 "AAccount",
                 "Update Number",
                 "ttuserid",
                 "2024-01-02T14:51:04Z",
             ),
             sample_task(
-                622484,
+                622_484,
                 "OtherApp",
                 "Create User",
                 "aauserid",
@@ -208,7 +208,7 @@ mod tests {
             .unwrap()
             .into_no_null_iter()
             .collect();
-        assert_eq!(keys, vec![622483, 622485]);
+        assert_eq!(keys, vec![622_483, 622_485]);
 
         // Sort descending
         let sorted_desc = filter_and_sort_tasks(df, "AAccount", "Update", true).unwrap();
@@ -219,7 +219,35 @@ mod tests {
             .unwrap()
             .into_no_null_iter()
             .collect();
-        assert_eq!(keys_desc, vec![622485, 622483]);
+        assert_eq!(keys_desc, vec![622_485, 622_483]);
+    }
+
+    #[test]
+    fn empty_filters_return_all_rows_sorted_and_missing_fields_default() {
+        let tasks = vec![
+            sample_task(102, "AppB", "Create", "u2", "2024-01-05T10:00:00Z"),
+            Task {
+                links: vec![],
+                fields: vec![Field {
+                    name: COL_TASK_KEY.to_string(),
+                    value: json!(101),
+                }],
+            },
+        ];
+
+        let df = tasks_to_dataframe(&tasks).unwrap();
+        assert_eq!(df.height(), 2);
+        let obj_val = df
+            .column(COL_OBJECT_NAME)
+            .unwrap()
+            .str()
+            .unwrap()
+            .get(1)
+            .unwrap();
+        assert_eq!(obj_val, "");
+
+        let sorted = filter_and_sort_tasks(df, "", "", false).unwrap();
+        assert_eq!(sorted.height(), 2);
     }
 
     #[test]

@@ -1,38 +1,37 @@
-use std::{collections::HashMap, fs, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use polars::datatypes::{AnyValue, TimeUnit};
+use polars::{
+    datatypes::{AnyValue, TimeUnit},
+    frame::DataFrame,
+};
 use prost_types::Timestamp;
-use surrealdb::Surreal;
-use surrealdb::engine::remote::ws::Client;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::{
-    Settings,
-    config::{AppConfig, Database},
+    config::{AppConfig, Settings},
     dataendpoint::action_mapper,
     datapolars,
-    db::types::Task,
+    db::{service::DBService, types::Task},
     error::CliError,
     file::{append_tasks_to_csv, load_task_keys, pop_first_csv_row},
     http::{
         client::rest_client,
         httprequests::{self, build_query_url, resolve_url_filters},
     },
+    model::Task as OimTask,
     types::ProvActionPayload,
 };
 
 use proto::user_server::User;
 
+#[allow(clippy::all, clippy::pedantic)]
 pub mod proto {
     tonic::include_proto!("requestsautomation");
 
-    pub(crate) const FILE_DESCRIPTOR_SET: &[u8] =
-        tonic::include_file_descriptor_set!("user_descriptor");
+    pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("user_descriptor");
 }
-
-type State = Arc<RwLock<Option<Settings>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageMode {
@@ -42,84 +41,103 @@ pub enum StorageMode {
 }
 
 impl StorageMode {
-    pub fn from_request(mode: &str, default_db: bool) -> Self {
-        match mode.trim().to_lowercase().as_str() {
-            "direct" | "now" | "return" | "grpc" => Self::Direct,
-            "db" | "database" | "surreal" | "surrealdb" => Self::Database,
-            "csv" | "file" => Self::File,
-            _ => {
-                if default_db {
-                    Self::Database
-                } else {
-                    Self::File
-                }
-            }
+    /// Resolves a gRPC request `mode` string into a [`StorageMode`].
+    ///
+    /// An empty or whitespace-only string falls back to `Database` when `default_db` is `true`,
+    /// or `File` otherwise. Any non-empty unrecognized value returns [`CliError::InvalidArgument`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::InvalidArgument`] if `mode` is non-empty and not a recognized alias.
+    pub fn from_request(mode: &str, default_db: bool) -> Result<Self, CliError> {
+        let normalized = mode.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" => Ok(if default_db {
+                Self::Database
+            } else {
+                Self::File
+            }),
+            "direct" | "now" | "return" | "grpc" => Ok(Self::Direct),
+            "db" | "database" | "surreal" | "surrealdb" => Ok(Self::Database),
+            "csv" | "file" => Ok(Self::File),
+            _ => Err(CliError::InvalidArgument(format!(
+                "Unknown storage mode: '{mode}'"
+            ))),
         }
     }
 }
 
 #[derive(Debug)]
-pub struct DBService {
-    pub conf: Database,
-    pub db: Option<Surreal<Client>>,
-    pub jwt: Option<String>,
+struct ServiceState {
+    settings: Settings,
+    http_client: reqwest::Client,
 }
 
 #[derive(Debug)]
 pub struct UserService {
-    pub state: State,
-    pub db: Option<Arc<Mutex<DBService>>>,
+    state: Arc<RwLock<ServiceState>>,
+    db: Arc<Mutex<Option<DBService>>>,
+    file_lock: Arc<Mutex<()>>,
 }
 
 impl UserService {
-    async fn get_config(&self) -> Result<Settings, CliError> {
-        debug!("Reading configuration from state");
+    async fn get_state(&self) -> (Settings, reqwest::Client) {
+        debug!("Reading configuration and HTTP client from state");
         let guard = self.state.read().await;
-        let settings = guard.as_ref().ok_or(CliError::EntityNotFound {
-            entity: "Settings",
-            id: 0,
-        })?;
-        Ok(settings.clone())
+        (guard.settings.clone(), guard.http_client.clone())
     }
 
+    /// Initializes the gRPC [`UserService`] with a pooled HTTP client and optional `SurrealDB` connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Http`] if building the HTTP client fails, or [`CliError::Database`]
+    /// if database persistence is enabled and connecting fails.
     pub async fn new(conf: Settings) -> Result<Self, CliError> {
-        let mut db = None;
-        if conf.db {
+        let http_client = rest_client(conf.grpc.timeout, conf.grpc.accept_invalid_certs)?;
+        let db = if conf.db {
             info!("Database persistence enabled");
-            let dbs = DBService::new(conf.database.clone()).await?;
-            db = Some(Arc::new(Mutex::new(dbs)));
+            Some(DBService::new(conf.database.clone()).await?)
         } else {
             info!("Database persistence disabled (defaulting to CSV/direct mode)");
-        }
+            None
+        };
 
-        let state = Arc::new(RwLock::new(Some(conf)));
-        Ok(Self { state, db })
+        Ok(Self {
+            state: Arc::new(RwLock::new(ServiceState {
+                settings: conf,
+                http_client,
+            })),
+            db: Arc::new(Mutex::new(db)),
+            file_lock: Arc::new(Mutex::new(())),
+        })
     }
 }
 
-fn anyvalue_to_clean_string(val: &AnyValue) -> String {
+fn truncate_preview(body: &str, max_bytes: usize) -> String {
+    if body.len() <= max_bytes {
+        return body.to_string();
+    }
+    let end = body.floor_char_boundary(max_bytes);
+    format!("{}...", &body[..end])
+}
+
+fn anyvalue_to_clean_string(val: &AnyValue<'_>) -> String {
     match val {
         AnyValue::String(s) => (*s).to_string(),
         AnyValue::StringOwned(s) => s.to_string(),
-        AnyValue::Datetime(ts, TimeUnit::Milliseconds, _) => {
-            let secs = ts / 1000;
-            let nsecs = ((ts % 1000).unsigned_abs() as u32) * 1_000_000;
-            DateTime::from_timestamp(secs, nsecs)
-                .map(|dt| dt.to_rfc3339())
-                .unwrap_or_else(|| val.to_string())
-        }
+        AnyValue::Datetime(ts, TimeUnit::Milliseconds, _) => DateTime::from_timestamp_millis(*ts)
+            .map_or_else(|| val.to_string(), |dt| dt.to_rfc3339()),
         AnyValue::Null => String::new(),
         other => other.to_string().trim_matches('"').to_string(),
     }
 }
 
-fn anyvalue_to_utc_datetime(val: &AnyValue) -> DateTime<Utc> {
-    if let AnyValue::Datetime(ts, TimeUnit::Milliseconds, _) = val {
-        let secs = ts / 1000;
-        let nsecs = ((ts % 1000).unsigned_abs() as u32) * 1_000_000;
-        if let Some(dt) = DateTime::from_timestamp(secs, nsecs) {
-            return dt;
-        }
+fn anyvalue_to_utc_datetime(val: &AnyValue<'_>) -> DateTime<Utc> {
+    if let AnyValue::Datetime(ts, TimeUnit::Milliseconds, _) = val
+        && let Some(dt) = DateTime::from_timestamp_millis(*ts)
+    {
+        return dt;
     }
 
     let raw = anyvalue_to_clean_string(val);
@@ -136,6 +154,67 @@ fn anyvalue_to_utc_datetime(val: &AnyValue) -> DateTime<Utc> {
     Utc::now()
 }
 
+fn dataframe_to_proto_tasks(df: &DataFrame) -> Vec<proto::TaskDetails> {
+    let mut tasks = Vec::with_capacity(df.height());
+    for idx in 0..df.height() {
+        if let Ok(row) = df.get_row(idx) {
+            let vals = &row.0;
+            tasks.push(proto::TaskDetails {
+                creation_date: anyvalue_to_clean_string(&vals[0]),
+                object_name: anyvalue_to_clean_string(&vals[1]),
+                key: anyvalue_to_clean_string(&vals[2]),
+                task_name: anyvalue_to_clean_string(&vals[3]),
+                target_user: anyvalue_to_clean_string(&vals[4]),
+            });
+        }
+    }
+    tasks
+}
+
+fn dataframe_to_db_tasks(df: &DataFrame) -> Vec<Task> {
+    let mut tasks = Vec::with_capacity(df.height());
+    for idx in 0..df.height() {
+        if let Ok(row) = df.get_row(idx) {
+            let vals = &row.0;
+            tasks.push(Task {
+                id: None,
+                process_instance_task_information_creation_date: anyvalue_to_utc_datetime(&vals[0]),
+                objects_name: anyvalue_to_clean_string(&vals[1]),
+                process_instance_task_details_key: anyvalue_to_clean_string(&vals[2]),
+                process_definition_tasks_task_name: anyvalue_to_clean_string(&vals[3]),
+                process_instance_task_information_target_user: anyvalue_to_clean_string(&vals[4]),
+            });
+        }
+    }
+    tasks
+}
+
+async fn process_tasks_df(
+    data: Vec<OimTask>,
+    filter_object: String,
+    filter_task: String,
+    sort_descending: bool,
+) -> Result<DataFrame, CliError> {
+    tokio::task::spawn_blocking(move || {
+        let df = datapolars::tasks_to_dataframe(&data)?;
+        let out =
+            datapolars::filter_and_sort_tasks(df, &filter_object, &filter_task, sort_descending)?;
+        Ok(out)
+    })
+    .await
+    .map_err(|e| CliError::Internal(format!("Task processing join error: {e}")))?
+}
+
+async fn run_blocking<T, F>(task: F) -> Result<T, CliError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CliError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|e| CliError::Internal(format!("Blocking task join error: {e}")))?
+}
+
 async fn perform_task_action(
     client: &reqwest::Client,
     conf: &AppConfig,
@@ -146,48 +225,194 @@ async fn perform_task_action(
     let puturl = format!("{}{}/{}", conf.baseurl, conf.urlput, id);
     debug!("Id: {id} PutUrl: {puturl} Action: {:?}", action);
 
-    let mut status: u16 = 0;
-    let mut attempt: i32 = 0;
+    let mut attempt = 0;
+    let mut succeeded = false;
 
-    while attempt < 3 && status != 200 {
+    while attempt < 3 && !succeeded {
         attempt += 1;
-        info!("Executing action '{}' on task {id} (attempt {attempt})", action.action);
+        info!(
+            "Executing action '{}' on task {id} (attempt {attempt})",
+            action.action
+        );
 
-        match httprequests::retrycall(
-            client,
-            &puturl,
-            action.clone(),
-            &conf.username,
-            &conf.password,
-        )
-        .await
+        match httprequests::retrycall(client, &puturl, action, &conf.username, &conf.password).await
         {
             Ok(response) => {
-                status = response.status().as_u16();
-                info!("Task {id} HTTP status: {status}");
+                let status = response.status();
+                succeeded = status.is_success();
+                info!("Task {id} HTTP status: {}", status.as_u16());
                 tasks_processed.insert(
                     id.to_string(),
                     proto::Task {
                         id: id.to_string(),
-                        status: response.status().to_string(),
+                        status: status.to_string(),
                     },
                 );
-                if status != 200 {
+                if !succeeded {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
             Err(e) => {
-                warn!("Action '{}' failed for task {id}: {e:?}", action.action);
+                warn!("Action '{}' failed for task {id}: {e}", action.action);
                 tasks_processed.insert(
                     id.to_string(),
                     proto::Task {
                         id: id.to_string(),
-                        status: "400".to_string(),
+                        status: format!("ERROR: {e}"),
                     },
                 );
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+    }
+}
+
+impl UserService {
+    async fn persist_tasks(
+        &self,
+        storage_mode: StorageMode,
+        path: &str,
+        out: DataFrame,
+        response_tasks: &mut Vec<proto::TaskDetails>,
+    ) -> Result<(), CliError> {
+        let num_rows = out.height();
+        match storage_mode {
+            StorageMode::Direct => {
+                response_tasks.extend(dataframe_to_proto_tasks(&out));
+            }
+            StorageMode::File => {
+                info!("Writing {num_rows} tasks to CSV file '{path}'");
+                let path_clone = path.to_string();
+                let _file_guard = self.file_lock.lock().await;
+                run_blocking(move || append_tasks_to_csv(&path_clone, out)).await?;
+            }
+            StorageMode::Database => {
+                info!("Writing {num_rows} tasks to SurrealDB");
+                let db_rows = dataframe_to_db_tasks(&out);
+                let db_guard = self.db.lock().await;
+                let db = db_guard.as_ref().ok_or_else(|| {
+                    CliError::FailedPrecondition("Database is not initialized".into())
+                })?;
+                for task_row in db_rows {
+                    db.db_create_entry(task_row).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn count_stored_tasks(
+        &self,
+        storage_mode: StorageMode,
+        path: &str,
+        response_tasks_len: usize,
+    ) -> Result<i32, CliError> {
+        match storage_mode {
+            StorageMode::Direct => Ok(i32::try_from(response_tasks_len).unwrap_or(i32::MAX)),
+            StorageMode::Database => {
+                let db_guard = self.db.lock().await;
+                let db = db_guard.as_ref().ok_or_else(|| {
+                    CliError::FailedPrecondition("Database is not initialized".into())
+                })?;
+                db.db_count_tasks().await
+            }
+            StorageMode::File => {
+                let path_clone = path.to_string();
+                let _file_guard = self.file_lock.lock().await;
+                let keys = run_blocking(move || load_task_keys(&path_clone)).await?;
+                Ok(i32::try_from(keys.len()).unwrap_or(i32::MAX))
+            }
+        }
+    }
+
+    async fn process_file_actions(
+        &self,
+        client: &reqwest::Client,
+        conf: &AppConfig,
+        path: &str,
+        action_payload: &ProvActionPayload,
+        tasks_processed: &mut HashMap<String, proto::Task>,
+    ) -> Result<(), CliError> {
+        let task_keys = {
+            let path_clone = path.to_string();
+            let _file_guard = self.file_lock.lock().await;
+            run_blocking(move || load_task_keys(&path_clone)).await?
+        };
+
+        for id in task_keys {
+            if conf.checkmode {
+                break;
+            }
+            perform_task_action(client, conf, &id, action_payload, tasks_processed).await;
+            {
+                let path_clone = path.to_string();
+                let _file_guard = self.file_lock.lock().await;
+                run_blocking(move || pop_first_csv_row(&path_clone)).await?;
+            }
+            if conf.sleep > 0 {
+                tokio::time::sleep(Duration::from_millis(conf.sleep)).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn process_db_actions(
+        &self,
+        client: &reqwest::Client,
+        conf: &AppConfig,
+        action_payload: &ProvActionPayload,
+        tasks_processed: &mut HashMap<String, proto::Task>,
+    ) -> Result<(), CliError> {
+        {
+            let db_guard = self.db.lock().await;
+            if db_guard.is_none() {
+                return Err(CliError::FailedPrecondition(
+                    "Database mode requested, but database is not enabled in settings".into(),
+                ));
+            }
+        }
+
+        loop {
+            if conf.checkmode {
+                break;
+            }
+
+            let next_task = {
+                let db_guard = self.db.lock().await;
+                let db = db_guard.as_ref().ok_or_else(|| {
+                    CliError::FailedPrecondition("Database is not initialized".into())
+                })?;
+                match db.db_get_first_row().await {
+                    Ok(task) => Some(task),
+                    Err(CliError::EntityNotFound { .. }) => None,
+                    Err(e) => return Err(e),
+                }
+            };
+
+            let Some(task) = next_task else {
+                break;
+            };
+
+            let task_id = task.process_instance_task_details_key;
+            let entry_id = task.id.ok_or_else(|| {
+                CliError::Internal("Task from SurrealDB missing RecordId".to_string())
+            })?;
+
+            perform_task_action(client, conf, &task_id, action_payload, tasks_processed).await;
+
+            {
+                let db_guard = self.db.lock().await;
+                let db = db_guard.as_ref().ok_or_else(|| {
+                    CliError::FailedPrecondition("Database is not initialized".into())
+                })?;
+                db.db_delete_by_id(entry_id).await?;
+            }
+
+            if conf.sleep > 0 {
+                tokio::time::sleep(Duration::from_millis(conf.sleep)).await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -197,32 +422,32 @@ impl User for UserService {
         &self,
         _request: tonic::Request<proto::UserRequest>,
     ) -> Result<tonic::Response<proto::ConfigResponse>, tonic::Status> {
-        let conf = Settings::new().map_err(|e| {
-            tonic::Status::new(
-                tonic::Code::Internal,
-                format!("Failed to load configuration: {e:?}"),
-            )
-        })?;
+        let conf = Settings::new().map_err(CliError::from)?;
+        let http_client = rest_client(conf.grpc.timeout, conf.grpc.accept_invalid_certs)?;
 
-        let mut db_status = "Database disabled".to_string();
-        if conf.db {
-            if let Some(db_service) = &self.db {
-                let mut db = db_service.lock().await;
-                db.db_reload().await.map_err(|e| {
-                    tonic::Status::new(
-                        tonic::Code::Internal,
-                        format!("Configuration reloaded, but database reload failed: {e:?}"),
-                    )
-                })?;
-                db_status = "Database connection reloaded successfully".to_string();
+        let db_status = {
+            let mut db_guard = self.db.lock().await;
+            if conf.db {
+                if let Some(db) = db_guard.as_mut() {
+                    db.db_reload(conf.database.clone()).await?;
+                    "Database connection reloaded successfully"
+                } else {
+                    *db_guard = Some(DBService::new(conf.database.clone()).await?);
+                    "Database connection initialized successfully"
+                }
             } else {
-                db_status =
-                    "Database enabled in config, but database service not initialized".to_string();
+                *db_guard = None;
+                "Database disabled"
             }
-        }
+        };
 
-        let mut confs = self.state.write().await;
-        *confs = Some(conf);
+        {
+            let mut state_guard = self.state.write().await;
+            *state_guard = ServiceState {
+                settings: conf,
+                http_client,
+            };
+        }
 
         Ok(tonic::Response::new(proto::ConfigResponse {
             result: format!("Reload successful. Status: {db_status}"),
@@ -233,41 +458,30 @@ impl User for UserService {
         &self,
         _request: tonic::Request<proto::UserRequest>,
     ) -> Result<tonic::Response<proto::ConfigResponse>, tonic::Status> {
-        let settings = self.get_config().await?;
+        let (settings, client) = self.get_state().await;
         let url = format!("{}{}", settings.grpc.baseurl, settings.grpc.urlput);
-        let client = rest_client(settings.grpc.timeout)?;
         let response = client
             .get(&url)
             .basic_auth(&settings.grpc.username, Some(&settings.grpc.password))
             .send()
             .await
-            .map_err(|e| {
-                tonic::Status::new(
-                    tonic::Code::Unavailable,
-                    format!("Connection failed to URL {url}: {e:?}"),
-                )
-            })?;
+            .map_err(CliError::from)?;
 
         let status_code = response.status();
-        let is_success = status_code.is_success();
+        let status_text = if status_code.is_success() {
+            "SUCCESS"
+        } else {
+            "FAILED"
+        };
         let body = response
             .text()
             .await
             .unwrap_or_else(|e| format!("Failed to read response body: {e:?}"));
 
-        let status_text = if is_success { "SUCCESS" } else { "FAILED" };
-        let body_preview = if body.len() > 500 {
-            format!("{}...", &body[..500])
-        } else {
-            body
-        };
-
+        let body_preview = truncate_preview(&body, 500);
         let result_message = format!(
-            "Connection Status: {}\nURL Checked: {}\nHTTP Status Code: {}\nResponse Body Preview:\n{}",
-            status_text,
-            url,
-            status_code.as_u16(),
-            body_preview
+            "Connection Status: {status_text}\nURL Checked: {url}\nHTTP Status Code: {}\nResponse Body Preview:\n{body_preview}",
+            status_code.as_u16()
         );
 
         Ok(tonic::Response::new(proto::ConfigResponse {
@@ -286,26 +500,24 @@ impl User for UserService {
         &self,
         _request: tonic::Request<proto::UserRequest>,
     ) -> Result<tonic::Response<proto::UserResponse>, tonic::Status> {
-        let settings = self.get_config().await?;
+        let (settings, _) = self.get_state().await;
 
         if settings.db {
-            let db_arc = self.db.as_ref().ok_or_else(|| {
-                tonic::Status::new(
-                    tonic::Code::FailedPrecondition,
-                    "Database is not initialized",
-                )
+            let db_guard = self.db.lock().await;
+            let db = db_guard.as_ref().ok_or_else(|| {
+                CliError::FailedPrecondition("Database is not initialized".into())
             })?;
-            let db = db_arc.lock().await;
             let deleted = db.db_delete_all("task").await?;
-            return Ok(tonic::Response::new(proto::UserResponse {
-                result: deleted.len() as i64,
-            }));
+            let count = i64::try_from(deleted.len()).unwrap_or(i64::MAX);
+            return Ok(tonic::Response::new(proto::UserResponse { result: count }));
         }
 
-        let file = &settings.grpc.filelist;
-        if Path::new(file).exists() {
-            fs::remove_file(file)
-                .map_err(|e| tonic::Status::new(tonic::Code::Internal, format!("{e:?}")))?;
+        let file = settings.grpc.filelist;
+        let _file_guard = self.file_lock.lock().await;
+        if tokio::fs::try_exists(&file).await.map_err(CliError::from)? {
+            tokio::fs::remove_file(&file)
+                .await
+                .map_err(CliError::from)?;
             info!("CSV file '{file}' deleted");
         }
 
@@ -319,16 +531,27 @@ impl User for UserService {
         let req = request.into_inner();
         info!("ProvTasksList Request: {:?}", req);
 
-        let settings = self.get_config().await?;
+        if req.limit < 0 {
+            return Err(CliError::InvalidArgument(format!(
+                "limit must be non-negative, got {}",
+                req.limit
+            ))
+            .into());
+        }
+
+        let (settings, client) = self.get_state().await;
         let conf = settings.grpc;
         let path = conf.filelist.clone();
 
-        let storage_mode = StorageMode::from_request(&req.mode, self.db.is_some());
-        if storage_mode == StorageMode::Database && self.db.is_none() {
-            return Err(tonic::Status::new(
-                tonic::Code::FailedPrecondition,
-                "Database mode requested, but database is not enabled in settings",
-            ));
+        let storage_mode = StorageMode::from_request(&req.mode, settings.db)?;
+        if storage_mode == StorageMode::Database {
+            let db_guard = self.db.lock().await;
+            if db_guard.is_none() {
+                return Err(CliError::FailedPrecondition(
+                    "Database mode requested, but database is not enabled in settings".into(),
+                )
+                .into());
+            }
         }
 
         let limit = req.limit;
@@ -337,7 +560,6 @@ impl User for UserService {
         } else {
             req.urlget
         };
-
         let filter_object = if req.filter_object.is_empty() {
             conf.filter1.clone()
         } else {
@@ -349,12 +571,11 @@ impl User for UserService {
             req.filter_task
         };
 
-        let urllist = resolve_url_filters(req.urlfilter, conf.urlfilter.as_ref());
-        let client = rest_client(conf.timeout)?;
+        let urllist = resolve_url_filters(&req.urlfilter, conf.urlfilter.as_deref());
         let geturl = format!("{}{}{}", conf.baseurl, conf.urlput, urlget);
         debug!("Expanded filter queries: {:?}", urllist);
 
-        let mut tasks_written = 0;
+        let mut tasks_written: i32 = 0;
         let mut response_tasks = Vec::new();
 
         for buildurl in urllist {
@@ -372,104 +593,39 @@ impl User for UserService {
                 &conf.password,
                 conf.entries,
             )
-            .await
-            .map_err(|e| {
-                tonic::Status::new(
-                    tonic::Code::NotFound,
-                    format!("Getting data from OIM failed: {e:?}"),
-                )
-            })?;
+            .await?;
 
-            let df = datapolars::tasks_to_dataframe(&data)?;
-            let mut out = datapolars::filter_and_sort_tasks(
-                df,
-                &filter_object,
-                &filter_task,
+            let mut out = process_tasks_df(
+                data,
+                filter_object.clone(),
+                filter_task.clone(),
                 req.sort_descending,
             )
-            .map_err(|e| {
-                tonic::Status::new(
-                    tonic::Code::InvalidArgument,
-                    format!("Filtering/sorting tasks failed: {e:?}"),
-                )
-            })?;
+            .await?;
 
             if limit > 0 {
-                let remaining = (limit - tasks_written) as usize;
+                let remaining = usize::try_from(limit - tasks_written).unwrap_or(0);
                 if out.height() > remaining {
                     out = out.slice(0, remaining);
                 }
             }
             let num_rows = out.height();
+            self.persist_tasks(storage_mode, &path, out, &mut response_tasks)
+                .await?;
 
-            match storage_mode {
-                StorageMode::Direct => {
-                    for idx in 0..num_rows {
-                        if let Ok(row) = out.get_row(idx) {
-                            let vals = &row.0;
-                            response_tasks.push(proto::TaskDetails {
-                                creation_date: anyvalue_to_clean_string(&vals[0]),
-                                object_name: anyvalue_to_clean_string(&vals[1]),
-                                key: anyvalue_to_clean_string(&vals[2]),
-                                task_name: anyvalue_to_clean_string(&vals[3]),
-                                target_user: anyvalue_to_clean_string(&vals[4]),
-                            });
-                        }
-                    }
-                }
-                StorageMode::File => {
-                    info!("Writing {num_rows} tasks to CSV file '{path}'");
-                    append_tasks_to_csv(&path, out)?;
-                }
-                StorageMode::Database => {
-                    info!("Writing {num_rows} tasks to SurrealDB");
-                    let db_arc = self.db.as_ref().unwrap();
-                    for idx in 0..num_rows {
-                        if let Ok(row) = out.get_row(idx) {
-                            let vals = &row.0;
-                            let task_row = Task {
-                                id: None,
-                                process_instance_task_information_creation_date:
-                                    anyvalue_to_utc_datetime(&vals[0]),
-                                objects_name: anyvalue_to_clean_string(&vals[1]),
-                                process_instance_task_details_key: anyvalue_to_clean_string(
-                                    &vals[2],
-                                ),
-                                process_definition_tasks_task_name: anyvalue_to_clean_string(
-                                    &vals[3],
-                                ),
-                                process_instance_task_information_target_user:
-                                    anyvalue_to_clean_string(&vals[4]),
-                            };
-                            let mut db = db_arc.lock().await;
-                            db.db_create_entry("task", task_row).await.map_err(|e| {
-                                tonic::Status::new(
-                                    tonic::Code::Internal,
-                                    format!("Failed to create SurrealDB task entry: {e:?}"),
-                                )
-                            })?;
-                        }
-                    }
-                }
-            }
-
-            tasks_written += num_rows as i32;
+            let added = i32::try_from(num_rows).unwrap_or(i32::MAX);
+            tasks_written = tasks_written.saturating_add(added);
         }
 
         let now = Utc::now();
         let timestamp = Timestamp {
             seconds: now.timestamp(),
-            nanos: now.timestamp_subsec_nanos() as i32,
+            nanos: i32::try_from(now.timestamp_subsec_nanos()).unwrap_or(0),
         };
 
-        let count = match storage_mode {
-            StorageMode::Direct => response_tasks.len() as i32,
-            StorageMode::Database => {
-                let db = self.db.as_ref().unwrap().lock().await;
-                db.db_count_tasks().await?
-            }
-            StorageMode::File => load_task_keys(&path)?.len() as i32,
-        };
+        let count = self
+            .count_stored_tasks(storage_mode, &path, response_tasks.len())
+            .await?;
 
         Ok(tonic::Response::new(proto::ListResponse {
             result: count,
@@ -486,21 +642,19 @@ impl User for UserService {
         let req = request.into_inner();
         let action_payload = action_mapper(&req)?;
 
-        let settings = self.get_config().await?;
+        let (settings, client) = self.get_state().await;
         let conf = &settings.grpc;
         let path = conf.filelist.clone();
+        let storage_mode = StorageMode::from_request(&req.mode, settings.db)?;
+
         info!(
             "ProvAction requested: action='{}', mode='{}', direct_ids={:?}",
             action_payload.action, req.mode, req.task_ids
         );
 
-        let client = rest_client(conf.timeout)?;
         let mut tasks_processed: HashMap<String, proto::Task> = HashMap::new();
 
-        // 1. If explicit task_ids were provided (or mode == "direct"), process them directly
-        if !req.task_ids.is_empty()
-            || StorageMode::from_request(&req.mode, settings.db) == StorageMode::Direct
-        {
+        if !req.task_ids.is_empty() || storage_mode == StorageMode::Direct {
             for id in &req.task_ids {
                 if conf.checkmode {
                     break;
@@ -515,68 +669,20 @@ impl User for UserService {
             }));
         }
 
-        let storage_mode = StorageMode::from_request(&req.mode, settings.db);
         match storage_mode {
             StorageMode::File => {
-                let task_keys = load_task_keys(&path)?;
-                for id in task_keys {
-                    if conf.checkmode {
-                        break;
-                    }
-                    perform_task_action(&client, conf, &id, &action_payload, &mut tasks_processed)
-                        .await;
-                    pop_first_csv_row(&path)?;
-                    if conf.sleep > 0 {
-                        tokio::time::sleep(Duration::from_millis(conf.sleep)).await;
-                    }
-                }
+                self.process_file_actions(
+                    &client,
+                    conf,
+                    &path,
+                    &action_payload,
+                    &mut tasks_processed,
+                )
+                .await?;
             }
             StorageMode::Database => {
-                let db_arc = self.db.as_ref().ok_or_else(|| {
-                    tonic::Status::new(
-                        tonic::Code::FailedPrecondition,
-                        "Database mode requested, but database is not enabled in settings",
-                    )
-                })?;
-
-                loop {
-                    if conf.checkmode {
-                        break;
-                    }
-
-                    // Lock only to read the oldest task, then release before network I/O
-                    let next_task = {
-                        let db = db_arc.lock().await;
-                        db.db_get_first_row("task").await.ok()
-                    };
-
-                    let Some(task) = next_task else {
-                        break;
-                    };
-
-                    let task_id = task.process_instance_task_details_key;
-                    let entry_id = task.id.expect("Task from SurrealDB must have a RecordId");
-
-                    perform_task_action(
-                        &client,
-                        conf,
-                        &task_id,
-                        &action_payload,
-                        &mut tasks_processed,
-                    )
-                    .await;
-
-                    {
-                        let db = db_arc.lock().await;
-                        db.db_delete_by_id(entry_id).await.map_err(|e| {
-                            tonic::Status::new(tonic::Code::Internal, format!("{e:?}"))
-                        })?;
-                    }
-
-                    if conf.sleep > 0 {
-                        tokio::time::sleep(Duration::from_millis(conf.sleep)).await;
-                    }
-                }
+                self.process_db_actions(&client, conf, &action_payload, &mut tasks_processed)
+                    .await?;
             }
             StorageMode::Direct => {}
         }
@@ -593,22 +699,85 @@ mod tests {
 
     #[test]
     fn storage_mode_resolution() {
-        assert_eq!(StorageMode::from_request("direct", false), StorageMode::Direct);
-        assert_eq!(StorageMode::from_request("grpc", true), StorageMode::Direct);
-        assert_eq!(StorageMode::from_request("db", false), StorageMode::Database);
-        assert_eq!(StorageMode::from_request("surrealdb", false), StorageMode::Database);
-        assert_eq!(StorageMode::from_request("csv", true), StorageMode::File);
-        assert_eq!(StorageMode::from_request("file", true), StorageMode::File);
-        assert_eq!(StorageMode::from_request("", true), StorageMode::Database);
-        assert_eq!(StorageMode::from_request("", false), StorageMode::File);
+        assert_eq!(
+            StorageMode::from_request("direct", false).unwrap(),
+            StorageMode::Direct
+        );
+        assert_eq!(
+            StorageMode::from_request("grpc", true).unwrap(),
+            StorageMode::Direct
+        );
+        assert_eq!(
+            StorageMode::from_request("db", false).unwrap(),
+            StorageMode::Database
+        );
+        assert_eq!(
+            StorageMode::from_request("surrealdb", false).unwrap(),
+            StorageMode::Database
+        );
+        assert_eq!(
+            StorageMode::from_request("csv", true).unwrap(),
+            StorageMode::File
+        );
+        assert_eq!(
+            StorageMode::from_request("file", true).unwrap(),
+            StorageMode::File
+        );
+        assert_eq!(
+            StorageMode::from_request("", true).unwrap(),
+            StorageMode::Database
+        );
+        assert_eq!(
+            StorageMode::from_request("   ", false).unwrap(),
+            StorageMode::File
+        );
+    }
+
+    #[test]
+    fn storage_mode_rejects_unknown_value() {
+        let err = StorageMode::from_request("bogus", false).unwrap_err();
+        assert!(matches!(err, CliError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn truncate_preview_handles_multibyte_utf8() {
+        let short = "hello 🌍";
+        assert_eq!(truncate_preview(short, 500), short);
+
+        // 498 ASCII bytes + 4-byte emoji crosses the 500-byte boundary
+        let mut s = "a".repeat(498);
+        s.push('🚀');
+        s.push_str("tail");
+        let preview = truncate_preview(&s, 500);
+        assert!(preview.ends_with("..."));
+        assert_eq!(preview.len(), 501); // 498 + "..."
+
+        // CJK 3-byte chars crossing byte 500
+        let cjk = "漢".repeat(200);
+        let cjk_preview = truncate_preview(&cjk, 500);
+        assert!(cjk_preview.ends_with("..."));
+        assert_eq!(cjk_preview.chars().count(), 169); // 166 chars (498 bytes) + "..."
     }
 
     #[test]
     fn anyvalue_datetime_conversion() {
-        // 2024-01-02T14:51:04Z = 1704207064000 ms
+        // 2024-01-02T14:51:04Z = 1_704_207_064_000 ms
         let av = AnyValue::Datetime(1_704_207_064_000, TimeUnit::Milliseconds, &None);
         let dt = anyvalue_to_utc_datetime(&av);
         assert_eq!(dt.timestamp(), 1_704_207_064);
         assert_eq!(anyvalue_to_clean_string(&av), "2024-01-02T14:51:04+00:00");
+
+        // Epoch
+        let epoch = AnyValue::Datetime(0, TimeUnit::Milliseconds, &None);
+        assert_eq!(anyvalue_to_utc_datetime(&epoch).timestamp(), 0);
+        assert_eq!(
+            anyvalue_to_clean_string(&epoch),
+            "1970-01-01T00:00:00+00:00"
+        );
+
+        // Negative timestamp (1.5 seconds before epoch)
+        let neg = AnyValue::Datetime(-1_500, TimeUnit::Milliseconds, &None);
+        let neg_dt = anyvalue_to_utc_datetime(&neg);
+        assert_eq!(neg_dt.timestamp_millis(), -1_500);
     }
 }

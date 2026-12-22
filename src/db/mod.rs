@@ -1,2 +1,2 @@
-mod db;
-pub(crate) mod types;
+pub mod service;
+pub mod types;

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use reqwest::{
     Client, Response,
@@ -9,10 +9,17 @@ use tracing::{debug, info};
 use crate::{
     error::CliError,
     grpcserver::proto::FilterValues,
-    model::{Root, Roots, Task},
+    model::{Root, Task},
     types::ProvActionPayload,
 };
 
+/// Fetches paginated provisioning tasks from the OIM REST endpoint, following `rel = "next"` links
+/// up to `fetched` pages.
+///
+/// # Errors
+///
+/// Returns [`CliError::Http`] if any HTTP request fails, returns a non-success status code,
+/// or yields an invalid JSON body.
 pub async fn get_data(
     client: &Client,
     url: &str,
@@ -20,7 +27,7 @@ pub async fn get_data(
     password: &str,
     fetched: u32,
 ) -> Result<Vec<Task>, CliError> {
-    let mut alltasks: Vec<Task> = vec![];
+    let mut alltasks: Vec<Task> = Vec::new();
     let mut more = true;
     let mut count = 0;
     let mut current_url = url.to_string();
@@ -28,11 +35,7 @@ pub async fn get_data(
     while more && count < fetched {
         let data = fetchdata(client, &current_url, username, password).await?;
         debug!("Entries in Backend: {:?}", data);
-        match data {
-            Roots::Root(d) => {
-                more = extract_tasks_and_next_link(d, &mut alltasks, &mut current_url);
-            }
-        }
+        more = extract_tasks_and_next_link(data, &mut alltasks, &mut current_url);
         count += 1;
     }
 
@@ -44,9 +47,9 @@ fn extract_tasks_and_next_link(data: Root, alltasks: &mut Vec<Task>, url: &mut S
         alltasks.append(&mut tasks);
     }
     let more = data.has_more;
-    for l in data.links {
-        if l.rel == "next" {
-            *url = l.href;
+    for link in data.links {
+        if link.rel == "next" {
+            *url = link.href;
         }
     }
     info!("{}/{}", data.count, data.total_result);
@@ -58,7 +61,7 @@ async fn fetchdata(
     url: &str,
     username: &str,
     password: &str,
-) -> Result<Roots, CliError> {
+) -> Result<Root, CliError> {
     debug!("Fetching data from: {}", url);
     let response = client
         .get(url)
@@ -66,26 +69,31 @@ async fn fetchdata(
         .header(ACCEPT, "application/json")
         .basic_auth(username, Some(password))
         .send()
-        .await?;
-    let t: Root = response.json().await?;
-    debug!("Total result: {}", t.total_result);
-    Ok(Roots::Root(t))
+        .await?
+        .error_for_status()?;
+    let root: Root = response.json().await?;
+    debug!("Total result: {}", root.total_result);
+    Ok(root)
 }
 
+/// Sends a provisioning task remediation `PUT` request to the OIM REST API.
+///
+/// # Errors
+///
+/// Returns [`CliError::Http`] if the HTTP request fails to send or times out.
 pub async fn retrycall(
     client: &Client,
     url: &str,
-    body: ProvActionPayload,
+    body: &ProvActionPayload,
     username: &str,
     password: &str,
 ) -> Result<Response, CliError> {
     debug!("PUT request to OIM API: {} with body: {:?}", url, body);
     let response = client
         .put(url)
-        .json(&body)
+        .json(body)
         .header("X-Requested-By", "rust")
         .basic_auth(username, Some(password))
-        .timeout(Duration::from_secs(5))
         .send()
         .await?;
     Ok(response)
@@ -99,6 +107,7 @@ pub async fn retrycall(
 /// - `"aa::bb::cc+eq+AA AND ggggg+eq+aa"`
 /// - `"aa::bb::cc+eq+AA AND ggggg+eq+bb"`
 /// - ...
+#[must_use]
 pub fn urlsbuilder(urlfilter: &[(String, Vec<String>)]) -> Vec<String> {
     let mut uri_groups: Vec<Vec<String>> = Vec::new();
     for (attr, values) in urlfilter {
@@ -132,22 +141,26 @@ pub fn urlsbuilder(urlfilter: &[(String, Vec<String>)]) -> Vec<String> {
 
 /// Builds combined OIM SCIM filter expressions from a gRPC `map<string, FilterValues>`.
 /// Keys are sorted lexicographically for deterministic query generation.
-pub fn filterbuilder(urlfilter: HashMap<String, FilterValues>) -> Vec<String> {
-    let mut keys: Vec<String> = urlfilter.keys().cloned().collect();
+#[must_use]
+pub fn filterbuilder<S: std::hash::BuildHasher>(
+    urlfilter: &HashMap<String, FilterValues, S>,
+) -> Vec<String> {
+    let mut keys: Vec<&String> = urlfilter.keys().collect();
     keys.sort();
 
     let ordered_pairs: Vec<(String, Vec<String>)> = keys
         .into_iter()
-        .filter_map(|k| urlfilter.get(&k).map(|fv| (k, fv.values.clone())))
+        .filter_map(|k| urlfilter.get(k).map(|fv| (k.clone(), fv.values.clone())))
         .collect();
 
     urlsbuilder(&ordered_pairs)
 }
 
 /// Resolves filter combinations from the gRPC request map first, falling back to config `urlfilter`.
-pub fn resolve_url_filters(
-    grpc_filter: HashMap<String, FilterValues>,
-    config_filter: Option<&Vec<(String, Vec<String>)>>,
+#[must_use]
+pub fn resolve_url_filters<S: std::hash::BuildHasher>(
+    grpc_filter: &HashMap<String, FilterValues, S>,
+    config_filter: Option<&[(String, Vec<String>)]>,
 ) -> Vec<String> {
     if !grpc_filter.is_empty() {
         filterbuilder(grpc_filter)
@@ -159,6 +172,7 @@ pub fn resolve_url_filters(
 }
 
 /// Combines a base endpoint URL (which may already contain `?q=...`) with a generated filter expression.
+#[must_use]
 pub fn build_query_url(geturl: &str, filter_expr: &str) -> String {
     let trimmed_base = geturl.trim();
     if filter_expr.is_empty() {
@@ -240,7 +254,7 @@ mod tests {
                 },
             ),
         ]);
-        let result = filterbuilder(fi);
+        let result = filterbuilder(&fi);
         assert_eq!(result.len(), 4);
         assert!(
             result.contains(&"role+eq+admin AND status+eq+active AND userid+eq+user1".to_string())
@@ -256,7 +270,7 @@ mod tests {
             "Objects.Name".to_string(),
             vec!["AAccount".to_string(), "BAccount".to_string()],
         )];
-        let result = resolve_url_filters(HashMap::new(), Some(&cfg));
+        let result = resolve_url_filters(&HashMap::new(), Some(&cfg));
         assert_eq!(
             result,
             vec![

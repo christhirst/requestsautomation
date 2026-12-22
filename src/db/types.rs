@@ -11,9 +11,3 @@ pub struct Task {
     pub process_definition_tasks_task_name: String,
     pub process_instance_task_information_target_user: String,
 }
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize, SurrealValue)]
-pub struct Record {
-    pub id: RecordId,
-}
