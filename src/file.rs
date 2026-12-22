@@ -144,7 +144,7 @@ mod tests {
 
         pop_first_csv_row(path).unwrap();
         let keys_after_second_pop = load_task_keys(path).unwrap();
-        assert!(keys_after_second_pop.is_empty());
+        assert_eq!(keys_after_second_pop, Vec::<String>::new());
 
         assert!(!Path::new(&format!("{path}.tmp")).exists());
     }
@@ -152,12 +152,12 @@ mod tests {
     #[test]
     fn missing_and_empty_csv_return_empty_keys_and_noop_pop() {
         let missing = "/tmp/requestsautomation_definitely_missing_12345.csv";
-        assert!(load_task_keys(missing).unwrap().is_empty());
+        assert_eq!(load_task_keys(missing).unwrap(), Vec::<String>::new());
         assert!(pop_first_csv_row(missing).is_ok());
 
         let temp = NamedTempFile::new("empty_tasks.csv").unwrap();
         let path = temp.path().to_str().unwrap();
-        assert!(load_task_keys(path).unwrap().is_empty());
+        assert_eq!(load_task_keys(path).unwrap(), Vec::<String>::new());
         assert!(pop_first_csv_row(path).is_ok());
     }
 
