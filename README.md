@@ -1,27 +1,26 @@
 # OIM Provisioning Task Automation (`requestsautomation`)
 
-A Rust gRPC service for querying, filtering, sorting, persisting, and remediating failed provisioning tasks in **Oracle Identity Manager / Oracle Identity Governance (OIM 12.2.1.4)** via the [Self Service ProvisioningTask REST API](https://docs.oracle.com/en/middleware/idm/identity-governance/12.2.1.4/oimss/api-provisioningtask.html).
+A Rust gRPC service for querying, filtering, sorting, persisting, and remediating failed provisioning tasks in **Oracle Identity Manager / Oracle Identity Governance (OIM 12.2.1.4)** via the [Self Service ProvisioningTask REST API](https://docs.oracle.com/en/middleware/idm/identity-governance/12.2.1.4/oimss/api-provisioningtask.html) (specifically [`GET /provtasks`](https://docs.oracle.com/en/middleware/idm/identity-governance/12.2.1.4/oimss/op-provtasks-get.html) and `PUT /provtasks/{taskid}`).
 
 ---
 
 ## Key Features
 
 1. **Combined OIM REST Query Filtering (`urlfilter`)**:
-   - Avoids repetitive filter definitions by expanding multi-key attribute filter lists into their Cartesian `AND` combinations.
+   - Avoids repetitive filter definitions by expanding multi-key attribute filter lists into their Cartesian `AND` combinations (note: spaces inside OIM attribute names are encoded as `::` in `q=`).
    - For example, configuring:
      ```toml
      urlfilter = [
-       ["aa::bb::cc", ["AA", "BB", "CC"]],
-       ["ggggg", ["aa", "bb", "cc"]]
+       ["Objects.Name", ["AD User", "OID User"]],
+       ["Process::Instance.Task::Details.Status", ["Rejected", "Pending"]]
      ]
      ```
      automatically expands into:
-     - `aa::bb::cc+eq+AA AND ggggg+eq+aa`
-     - `aa::bb::cc+eq+AA AND ggggg+eq+bb`
-     - `aa::bb::cc+eq+AA AND ggggg+eq+cc`
-     - `aa::bb::cc+eq+BB AND ggggg+eq+aa`
-     - `aa::bb::cc+eq+BB AND ggggg+eq+bb`
-     - ...
+     - `Objects.Name+eq+AD User AND Process::Instance.Task::Details.Status+eq+Rejected`
+     - `Objects.Name+eq+AD User AND Process::Instance.Task::Details.Status+eq+Pending`
+     - `Objects.Name+eq+OID User AND Process::Instance.Task::Details.Status+eq+Rejected`
+     - `Objects.Name+eq+OID User AND Process::Instance.Task::Details.Status+eq+Pending`
+   - Each expanded filter is requested via `GET <baseurl><urlput>?q=<filter>` (or appended with `AND` when `urlget` already contains `?q=...`).
 2. **In-Memory Data Processing & Sorting with Polars**:
    - Converts OIM `ProvisioningTask` JSON fields (`Process Instance.Task Information.Creation Date`, `Objects.Name`, `Process Instance.Task Details.Key`, `Process Definition.Tasks.Task Name`, `Process Instance.Task Information.Target User`) into a Polars `DataFrame`.
    - Filters tasks by Application/Object Name (`filter1` / `filter_object`) and Task Name (`filter2` / `filter_task`).
@@ -137,9 +136,9 @@ data:
   APP_DB: "false"
   APP_GRPC__BASEURL: "https://oim.example.com:14000"
   APP_GRPC__URLPUT: "/iam/governance/selfservice/api/v1/provtasks"
-  APP_GRPC__URLGET: ""
+  APP_GRPC__URLGET: "?q=Process::Instance.Task::Details.Status+eq+Rejected"
   APP_GRPC__ENTRIES: "10"
-  APP_GRPC__FILTER1: "AAccount"
+  APP_GRPC__FILTER1: "AD User"
   APP_GRPC__FILTER2: "Update"
   APP_GRPC__CHECKMODE: "false"
   APP_GRPC__FILELIST: "/tmp/tasks.csv"
@@ -155,7 +154,8 @@ data:
   local.toml: |
     [grpc]
     urlfilter = [
-      ["Objects.Name", ["AAccount", "BAccount"]]
+      ["Objects.Name", ["AD User", "OID User"]],
+      ["Process::Definition.Tasks.Task::Name", ["Create User", "Update User"]]
     ]
 ```
 
@@ -221,7 +221,6 @@ host = "0.0.0.0"
 user = "admin"
 password = ""
 url = "127.0.0.1:8000"
-token = ""
 namespace = "test"
 database = "test"
 ```
@@ -229,25 +228,23 @@ database = "test"
 ### Example `config/development.toml`
 ```toml
 [grpc]
-grpcport = "http://0.0.0.0:50051"
 username = "xelsysadm"
 password = "password"
 baseurl = "https://oim.example.com:14000"
 urlput = "/iam/governance/selfservice/api/v1/provtasks"
 urlget = "?q=Process::Instance.Task::Details.Status+eq+Rejected"
 urlfilter = [
-  ["aa::bb::cc", ["AA", "BB", "CC"]],
-  ["ggggg", ["aa", "bb", "cc"]]
+  ["Objects.Name", ["AD User", "OID User"]],
+  ["Process::Definition.Tasks.Task::Name", ["Create User", "Update User"]]
 ]
-printmode = false
 checkmode = false
-filemode = true
 entries = 10
-filter1 = "AAccount"
+filter1 = "AD User"
 filter2 = "Update"
 filelist = "path4.csv"
 timeout = 30
 sleep = 1000
+accept_invalid_certs = true
 ```
 
 ---
@@ -279,35 +276,46 @@ grpcurl -plaintext localhost:50051 list requestsautomation.User
 #### A. Return Tasks Directly via gRPC (`mode: "direct"`)
 ```bash
 grpcurl -plaintext -d '{
-  "urlget": "/te?q=123+eq+123 AND ",
+  "urlget": "?q=Process::Instance.Task::Details.Status+eq+Rejected",
   "urlfilter": {
-    "aa::bb::cc": { "values": ["AA", "BB", "CC"] },
-    "ggggg": { "values": ["aa", "bb", "cc"] }
+    "Objects.Name": { "values": ["AD User", "OID User"] },
+    "Process::Definition.Tasks.Task::Name": { "values": ["Create User", "Update User"] }
   },
   "mode": "direct",
-  "filter_object": "AAccount",
+  "filter_object": "AD User",
   "filter_task": "Update",
   "sort_descending": false,
   "limit": 50
 }' localhost:50051 requestsautomation.User/ProvTasksList
 ```
 
+This generates paginated OIM REST requests matching [`GET /provtasks`](https://docs.oracle.com/en/middleware/idm/identity-governance/12.2.1.4/oimss/op-provtasks-get.html) (one per filter combination, sorted by key), for example:
+```http
+GET /iam/governance/selfservice/api/v1/provtasks?q=Process::Instance.Task::Details.Status+eq+Rejected AND Objects.Name+eq+AD User AND Process::Definition.Tasks.Task::Name+eq+Create User HTTP/1.1
+Host: oim.example.com:14000
+Accept: application/json
+Content-Type: application/json
+Authorization: Basic <base64(username:password)>
+```
+
 #### B. Save Tasks to CSV File (`mode: "file"`)
 ```bash
 grpcurl -plaintext -d '{
+  "urlget": "?q=Process::Instance.Task::Details.Status+eq+Rejected",
   "urlfilter": {
-    "Objects.Name": { "values": ["AAccount"] }
+    "Objects.Name": { "values": ["AD User"] }
   },
   "mode": "file"
 }' localhost:50051 requestsautomation.User/ProvTasksList
 ```
 
 #### C. Save Tasks to SurrealDB (`mode: "db"`)
-Requires `db = true` in `config/default.toml`.
+Requires `db = true` in `config/default.toml` (or `APP_DB=true`).
 ```bash
 grpcurl -plaintext -d '{
   "urlfilter": {
-    "Objects.Name": { "values": ["AAccount"] }
+    "Objects.Name": { "values": ["AD User"] },
+    "Process::Instance.Task::Details.Status": { "values": ["Rejected"] }
   },
   "mode": "db"
 }' localhost:50051 requestsautomation.User/ProvTasksList

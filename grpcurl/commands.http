@@ -12,28 +12,31 @@ GRPC localhost:50051/requestsautomation.User/CheckCon
     "id": "default"
 }
 
-### GenList (Combined URL Filters - CSV Persistence Mode)
+### GenList (Combined OIM provtasks Filters - CSV Persistence Mode)
 GRPC localhost:50051/requestsautomation.User/GenList
 {
-    "urlget": "/te?q=123+eq+123 AND ",
+    "urlget": "?q=Process::Instance.Task::Details.Status+eq+Rejected",
     "urlfilter": {
-        "aa::bb::cc": {
-            "values": ["AA", "BB", "CC"]
+        "Objects.Name": {
+            "values": ["AD User", "OID User"]
         },
-        "ggggg": {
-            "values": ["aa", "bb", "cc"]
+        "Process::Definition.Tasks.Task::Name": {
+            "values": ["Create User", "Update User"]
         }
     },
     "mode": "file"
 }
 
-### GenList (Combined URL Filters - SurrealDB Persistence Mode)
+### GenList (Combined OIM provtasks Filters - SurrealDB Persistence Mode)
 GRPC localhost:50051/requestsautomation.User/GenList
 {
-    "urlget": "/te?q=123+eq+123 AND ",
+    "urlget": "",
     "urlfilter": {
-        "aa::bb::cc": {
-            "values": ["AA", "BB"]
+        "Objects.Name": {
+            "values": ["AD User", "OID User"]
+        },
+        "Process::Instance.Task::Details.Status": {
+            "values": ["Rejected"]
         }
     },
     "mode": "db"
@@ -42,10 +45,10 @@ GRPC localhost:50051/requestsautomation.User/GenList
 ### GenList (Direct Return Mode via gRPC)
 GRPC localhost:50051/requestsautomation.User/GenList
 {
-    "urlget": "",
+    "urlget": "?q=Process::Instance.Task::Details.Status+eq+Rejected",
     "urlfilter": {
         "Objects.Name": {
-            "values": ["AAccount"]
+            "values": ["AD User"]
         }
     },
     "mode": "direct"
@@ -54,16 +57,20 @@ GRPC localhost:50051/requestsautomation.User/GenList
 ### ProvTasksList (Direct Return Mode with Custom Polars Filters & Sorting)
 GRPC localhost:50051/requestsautomation.User/ProvTasksList
 {
-    "urlget": "/te?q=123+eq+123 AND ",
+    "urlget": "?q=Process::Instance.Task::Details.Status+eq+Rejected",
     "urlfilter": {
-        "aa::bb::cc": {
-            "values": ["AA", "BB"]
+        "Objects.Name": {
+            "values": ["AD User", "OID User"]
+        },
+        "Process::Definition.Tasks.Task::Name": {
+            "values": ["Create User", "Update User"]
         }
     },
     "mode": "direct",
-    "filter_object": "AAccount",
+    "filter_object": "AD User",
     "filter_task": "Update",
-    "sort_descending": false
+    "sort_descending": false,
+    "limit": 50
 }
 
 ### ProvAction - Retry Tasks (from configured storage or specified mode)
