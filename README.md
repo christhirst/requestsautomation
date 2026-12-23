@@ -74,7 +74,139 @@ Configuration is loaded in order from:
 1. `config/default.toml`
 2. `config/<RUN_MODE>.toml` (defaults to `config/development.toml`)
 3. `config/local.toml` (optional, untracked)
-4. Environment variables prefixed with `APP_` (and `LOGLEVEL` for logging)
+4. Environment variables prefixed with `APP_` (using `__` to separate nested sections from keys), plus `RUN_MODE` and `LOGLEVEL`
+
+> **Naming rule:** use `APP_` followed by the TOML section, a **double underscore (`__`)**, and the key name (e.g. `APP_GRPC__PASSWORD`, not `APP_GRPC_PASSWORD`). Single underscores remain part of snake_case names such as `GRPC_SERVER` and `ACCEPT_INVALID_CERTS`.
+
+### Environment Variables
+
+| Variable | TOML Key | Description |
+| --- | --- | --- |
+| `RUN_MODE` | — | Selects `config/<RUN_MODE>.toml` (defaults to `development`) |
+| `LOGLEVEL` | `loglevel` | Overrides runtime log level (`ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`) |
+| `APP_DB` | `db` | Enable SurrealDB persistence (`true` / `false`) |
+| `APP_LOGLEVEL` | `loglevel` | Default log level when `LOGLEVEL` is unset |
+| `APP_GRPC__USERNAME` | `grpc.username` | OIM Basic Auth username |
+| `APP_GRPC__PASSWORD` | `grpc.password` | OIM Basic Auth password (store in a Secret) |
+| `APP_GRPC__BASEURL` | `grpc.baseurl` | OIM base URL (e.g. `https://oim.example.com:14000`) |
+| `APP_GRPC__URLPUT` | `grpc.urlput` | OIM provisioning tasks path (e.g. `/iam/governance/selfservice/api/v1/provtasks`) |
+| `APP_GRPC__URLGET` | `grpc.urlget` | Optional default query suffix (e.g. `?q=...`) |
+| `APP_GRPC__ENTRIES` | `grpc.entries` | Maximum number of paginated pages to fetch |
+| `APP_GRPC__FILTER1` | `grpc.filter1` | Default object/application name filter |
+| `APP_GRPC__FILTER2` | `grpc.filter2` | Default task name filter |
+| `APP_GRPC__CHECKMODE` | `grpc.checkmode` | Dry-run mode when `true` (skips remediation PUT calls) |
+| `APP_GRPC__FILELIST` | `grpc.filelist` | Path to local CSV queue file |
+| `APP_GRPC__TIMEOUT` | `grpc.timeout` | HTTP request timeout in seconds |
+| `APP_GRPC__SLEEP` | `grpc.sleep` | Delay between remediation requests in milliseconds |
+| `APP_GRPC__ACCEPT_INVALID_CERTS` | `grpc.accept_invalid_certs` | Accept self-signed TLS certs (`true` by default; set `false` for strict TLS) |
+| `APP_GRPC_SERVER__HOST` | `grpc_server.host` | gRPC server bind host (e.g. `0.0.0.0`) |
+| `APP_GRPC_SERVER__PORT` | `grpc_server.port` | gRPC server bind port (e.g. `50051`) |
+| `APP_DATABASE__URL` | `database.url` | SurrealDB endpoint URL |
+| `APP_DATABASE__USER` | `database.user` | SurrealDB username |
+| `APP_DATABASE__PASSWORD` | `database.password` | SurrealDB password (store in a Secret) |
+| `APP_DATABASE__NAMESPACE` | `database.namespace` | SurrealDB namespace |
+| `APP_DATABASE__DATABASE` | `database.database` | SurrealDB database name |
+
+> **Note:** `config/production.toml` is empty by default. When running with `RUN_MODE=production`, provide all required `[grpc]` settings via `APP_GRPC__*` environment variables or by mounting `config/local.toml`. Complex nested values like `grpc.urlfilter` are best set in a mounted TOML file (`config/local.toml`) or passed per-request via gRPC.
+
+### Kubernetes Configuration (`Secret` & `Deployment`)
+
+#### 1. Secret (credentials)
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: oim-automation-secret
+type: Opaque
+stringData:
+  APP_GRPC__USERNAME: "xelsysadm"
+  APP_GRPC__PASSWORD: "replace-with-oim-password"
+  APP_DATABASE__USER: "admin"
+  APP_DATABASE__PASSWORD: "replace-with-db-password"
+```
+
+#### 2. ConfigMap (non-secret settings and optional `local.toml`)
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oim-automation-config
+data:
+  RUN_MODE: "production"
+  LOGLEVEL: "INFO"
+  APP_DB: "false"
+  APP_GRPC__BASEURL: "https://oim.example.com:14000"
+  APP_GRPC__URLPUT: "/iam/governance/selfservice/api/v1/provtasks"
+  APP_GRPC__URLGET: ""
+  APP_GRPC__ENTRIES: "10"
+  APP_GRPC__FILTER1: "AAccount"
+  APP_GRPC__FILTER2: "Update"
+  APP_GRPC__CHECKMODE: "false"
+  APP_GRPC__FILELIST: "/tmp/tasks.csv"
+  APP_GRPC__TIMEOUT: "30"
+  APP_GRPC__SLEEP: "1000"
+  APP_GRPC__ACCEPT_INVALID_CERTS: "false"
+  APP_GRPC_SERVER__HOST: "0.0.0.0"
+  APP_GRPC_SERVER__PORT: "50051"
+  APP_DATABASE__URL: "127.0.0.1:8000"
+  APP_DATABASE__NAMESPACE: "prod"
+  APP_DATABASE__DATABASE: "tasks"
+  # Optional TOML override (e.g. for nested urlfilter lists)
+  local.toml: |
+    [grpc]
+    urlfilter = [
+      ["Objects.Name", ["AAccount", "BAccount"]]
+    ]
+```
+
+#### 3. Deployment
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: requestsautomation
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: requestsautomation
+  template:
+    metadata:
+      labels:
+        app: requestsautomation
+    spec:
+      containers:
+        - name: requestsautomation
+          image: raynkami/rust.auto:latest
+          ports:
+            - containerPort: 50051
+              name: grpc
+          envFrom:
+            - configMapRef:
+                name: oim-automation-config
+            - secretRef:
+                name: oim-automation-secret
+          # Or inject individual secret keys explicitly:
+          # env:
+          #   - name: APP_GRPC__PASSWORD
+          #     valueFrom:
+          #       secretKeyRef:
+          #         name: oim-automation-secret
+          #         key: APP_GRPC__PASSWORD
+          # Optional: mount local.toml if you use urlfilter in the ConfigMap
+          volumeMounts:
+            - name: local-config
+              mountPath: /app/config/local.toml
+              subPath: local.toml
+              readOnly: true
+      volumes:
+        - name: local-config
+          configMap:
+            name: oim-automation-config
+            items:
+              - key: local.toml
+                path: local.toml
+```
 
 ### Example `config/default.toml`
 ```toml
