@@ -22,7 +22,8 @@ RUN cargo chef cook --release --target x86_64-unknown-linux-musl --recipe-path r
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
 COPY proto ./proto
-COPY config ./config
+
+#COPY config ./config
 COPY build.rs ./
 
 # Build application
@@ -30,7 +31,8 @@ RUN cargo build --release --target x86_64-unknown-linux-musl --bin requestsautom
 
 FROM gcr.io/distroless/cc AS runtime
 WORKDIR /app
-COPY --from=builder /app/config /app/config
+RUN mkdir config
+#COPY --from=builder /app/config /app/config
 COPY --from=builder /app/target/x86_64-unknown-linux-musl/release/requestsautomation /app/requestsautomation
 EXPOSE 8180 8280 50051
 CMD ["./requestsautomation"]
