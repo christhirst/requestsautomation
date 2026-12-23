@@ -95,6 +95,29 @@ GRPC localhost:50051/requestsautomation.User/ProvAction
     "task_ids": ["622483", "622484"]
 }
 
+### WatchTasks - Stream CSV Queue Until Empty
+GRPC localhost:50051/requestsautomation.User/WatchTasks
+{
+    "mode": "file",
+    "stop_when_empty": true
+}
+
+### WatchTasks - Stream SurrealDB Queue
+GRPC localhost:50051/requestsautomation.User/WatchTasks
+{
+    "mode": "db",
+    "limit": 50,
+    "poll_interval_ms": 1000
+}
+
+### WatchTasks - Lightweight Count-Only Monitor
+GRPC localhost:50051/requestsautomation.User/WatchTasks
+{
+    "mode": "file",
+    "omit_tasks": true,
+    "poll_interval_ms": 500
+}
+
 ### DbDelete
 GRPC localhost:50051/requestsautomation.User/DbDelete
 {

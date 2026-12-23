@@ -9,6 +9,7 @@ service User {
   rpc ProvTasksList(FilterRequest) returns (ListResponse);
   rpc ProvAction(ProvActionRequest) returns (Dictionary);
   rpc DbDelete(UserRequest) returns (UserResponse);
+  rpc WatchTasks(WatchTasksRequest) returns (stream TasksSnapshot);
 }
 
 enum ActionType {
@@ -70,4 +71,19 @@ message UserResponse {
 
 message ConfigResponse {
   string result = 1;
+}
+
+message WatchTasksRequest {
+  string mode = 1;
+  uint32 poll_interval_ms = 2;
+  int32 limit = 3;
+  bool stop_when_empty = 4;
+  bool omit_tasks = 5;
+}
+
+message TasksSnapshot {
+  google.protobuf.Timestamp time = 1;
+  int32 remaining_count = 2;
+  string source = 3;
+  repeated TaskDetails tasks = 4;
 }

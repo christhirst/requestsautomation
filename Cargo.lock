@@ -3237,6 +3237,7 @@ dependencies = [
  "surrealdb-types",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

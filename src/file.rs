@@ -4,13 +4,90 @@ use std::{
 };
 
 use polars::{
+    datatypes::AnyValue,
     frame::DataFrame,
     io::{SerReader, SerWriter},
     lazy::frame::IntoLazy,
     prelude::{CsvReader, CsvWriter},
 };
 
-use crate::{datapolars::COL_TASK_KEY, error::CliError};
+use crate::{
+    datapolars::{
+        COL_CREATION_DATE, COL_OBJECT_NAME, COL_TARGET_USER, COL_TASK_KEY, COL_TASK_NAME,
+    },
+    error::CliError,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvTaskRecord {
+    pub creation_date: String,
+    pub object_name: String,
+    pub key: String,
+    pub task_name: String,
+    pub target_user: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvSnapshot {
+    pub total_count: usize,
+    pub tasks: Vec<CsvTaskRecord>,
+}
+
+fn anyvalue_to_csv_string(val: &AnyValue<'_>) -> String {
+    match val {
+        AnyValue::Null => String::new(),
+        AnyValue::String(s) => (*s).to_string(),
+        AnyValue::StringOwned(s) => s.to_string(),
+        other => other.to_string().trim_matches('"').to_string(),
+    }
+}
+
+/// Loads a snapshot of queued tasks from the CSV file at `path`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Polars`] if the CSV cannot be parsed or is missing expected columns.
+pub fn load_csv_snapshot(
+    path: &str,
+    limit: Option<usize>,
+    omit_tasks: bool,
+) -> Result<CsvSnapshot, CliError> {
+    if !Path::new(path).exists() || fs::metadata(path).map_or(0, |m| m.len()) == 0 {
+        return Ok(CsvSnapshot {
+            total_count: 0,
+            tasks: Vec::new(),
+        });
+    }
+
+    let df = CsvReader::from_path(path)?.finish()?;
+    let total_count = df.height();
+    if omit_tasks || total_count == 0 {
+        return Ok(CsvSnapshot {
+            total_count,
+            tasks: Vec::new(),
+        });
+    }
+
+    let creation_dates = df.column(COL_CREATION_DATE)?;
+    let object_names = df.column(COL_OBJECT_NAME)?;
+    let task_keys = df.column(COL_TASK_KEY)?;
+    let task_names = df.column(COL_TASK_NAME)?;
+    let target_users = df.column(COL_TARGET_USER)?;
+
+    let take = limit.unwrap_or(total_count).min(total_count);
+    let mut tasks = Vec::with_capacity(take);
+    for idx in 0..take {
+        tasks.push(CsvTaskRecord {
+            creation_date: anyvalue_to_csv_string(&creation_dates.get(idx)?),
+            object_name: anyvalue_to_csv_string(&object_names.get(idx)?),
+            key: anyvalue_to_csv_string(&task_keys.get(idx)?),
+            task_name: anyvalue_to_csv_string(&task_names.get(idx)?),
+            target_user: anyvalue_to_csv_string(&target_users.get(idx)?),
+        });
+    }
+
+    Ok(CsvSnapshot { total_count, tasks })
+}
 
 /// Writes `out` to `file`, including the CSV header only when the file is currently empty.
 ///
@@ -169,5 +246,47 @@ mod tests {
 
         let err = load_task_keys(path).unwrap_err();
         assert!(matches!(err, CliError::Polars(_)));
+    }
+
+    #[test]
+    fn load_csv_snapshot_handles_missing_empty_limit_and_omit_tasks() {
+        let missing = "/tmp/requestsautomation_missing_snapshot_12345.csv";
+        let missing_snap = load_csv_snapshot(missing, None, false).unwrap();
+        assert_eq!(missing_snap.total_count, 0);
+        assert_eq!(missing_snap.tasks, Vec::new());
+
+        let temp = NamedTempFile::new("snapshot_tasks.csv").unwrap();
+        let path = temp.path().to_str().unwrap();
+        let empty_snap = load_csv_snapshot(path, None, false).unwrap();
+        assert_eq!(empty_snap.total_count, 0);
+        assert_eq!(empty_snap.tasks, Vec::new());
+
+        let df = DataFrame::new(vec![
+            Series::new(
+                COL_CREATION_DATE,
+                vec!["2024-01-02T14:51:04.000", "2024-01-03T14:51:04.000"],
+            ),
+            Series::new(COL_OBJECT_NAME, vec!["AD User", "OID User"]),
+            Series::new(COL_TASK_KEY, vec![622_483_i64, 622_484_i64]),
+            Series::new(COL_TASK_NAME, vec!["Create User", "Update User"]),
+            Series::new(COL_TARGET_USER, vec!["u1", "u2"]),
+        ])
+        .unwrap();
+        append_tasks_to_csv(path, df).unwrap();
+
+        let full = load_csv_snapshot(path, None, false).unwrap();
+        assert_eq!(full.total_count, 2);
+        assert_eq!(full.tasks.len(), 2);
+        assert_eq!(full.tasks[0].key, "622483");
+        assert_eq!(full.tasks[1].object_name, "OID User");
+
+        let limited = load_csv_snapshot(path, Some(1), false).unwrap();
+        assert_eq!(limited.total_count, 2);
+        assert_eq!(limited.tasks.len(), 1);
+        assert_eq!(limited.tasks[0].key, "622483");
+
+        let omitted = load_csv_snapshot(path, None, true).unwrap();
+        assert_eq!(omitted.total_count, 2);
+        assert_eq!(omitted.tasks, Vec::new());
     }
 }

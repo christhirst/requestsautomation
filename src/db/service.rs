@@ -162,4 +162,24 @@ impl DBService {
             id: 0,
         })
     }
+
+    /// Lists queued tasks from `SurrealDB` ordered oldest-first, optionally capped at `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Database`] if the query or deserialization fails.
+    pub async fn db_list_tasks(&self, limit: Option<i32>) -> Result<Vec<Task>, CliError> {
+        let mut response = if let Some(max) = limit.filter(|&n| n > 0) {
+            self.db
+                .query("SELECT * FROM task ORDER BY process_instance_task_information_creation_date ASC LIMIT $limit;")
+                .bind(("limit", max))
+                .await?
+        } else {
+            self.db
+                .query("SELECT * FROM task ORDER BY process_instance_task_information_creation_date ASC;")
+                .await?
+        };
+        let tasks: Vec<Task> = response.take(0)?;
+        Ok(tasks)
+    }
 }

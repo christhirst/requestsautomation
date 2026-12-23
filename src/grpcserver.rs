@@ -6,7 +6,8 @@ use polars::{
     frame::DataFrame,
 };
 use prost_types::Timestamp;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
     datapolars,
     db::{service::DBService, types::Task},
     error::CliError,
-    file::{append_tasks_to_csv, load_task_keys, pop_first_csv_row},
+    file::{append_tasks_to_csv, load_csv_snapshot, load_task_keys, pop_first_csv_row},
     http::{
         client::rest_client,
         httprequests::{self, build_query_url, resolve_url_filters},
@@ -73,11 +74,12 @@ struct ServiceState {
     http_client: reqwest::Client,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UserService {
     state: Arc<RwLock<ServiceState>>,
     db: Arc<Mutex<Option<DBService>>>,
     file_lock: Arc<Mutex<()>>,
+    queue_notify: Arc<watch::Sender<u64>>,
 }
 
 impl UserService {
@@ -85,6 +87,10 @@ impl UserService {
         debug!("Reading configuration and HTTP client from state");
         let guard = self.state.read().await;
         (guard.settings.clone(), guard.http_client.clone())
+    }
+
+    fn notify_queue_changed(&self) {
+        self.queue_notify.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     /// Initializes the gRPC [`UserService`] with a pooled HTTP client and optional `SurrealDB` connection.
@@ -102,6 +108,7 @@ impl UserService {
             info!("Database persistence disabled (defaulting to CSV/direct mode)");
             None
         };
+        let (queue_tx, _rx) = watch::channel(0_u64);
 
         Ok(Self {
             state: Arc::new(RwLock::new(ServiceState {
@@ -110,7 +117,16 @@ impl UserService {
             })),
             db: Arc::new(Mutex::new(db)),
             file_lock: Arc::new(Mutex::new(())),
+            queue_notify: Arc::new(queue_tx),
         })
+    }
+}
+
+fn current_timestamp() -> Timestamp {
+    let now = Utc::now();
+    Timestamp {
+        seconds: now.timestamp(),
+        nanos: i32::try_from(now.timestamp_subsec_nanos()).unwrap_or(0),
     }
 }
 
@@ -285,6 +301,7 @@ impl UserService {
                 let path_clone = path.to_string();
                 let _file_guard = self.file_lock.lock().await;
                 run_blocking(move || append_tasks_to_csv(&path_clone, out)).await?;
+                self.notify_queue_changed();
             }
             StorageMode::Database => {
                 info!("Writing {num_rows} tasks to SurrealDB");
@@ -296,6 +313,8 @@ impl UserService {
                 for task_row in db_rows {
                     db.db_create_entry(task_row).await?;
                 }
+                drop(db_guard);
+                self.notify_queue_changed();
             }
         }
         Ok(())
@@ -349,6 +368,7 @@ impl UserService {
                 let _file_guard = self.file_lock.lock().await;
                 run_blocking(move || pop_first_csv_row(&path_clone)).await?;
             }
+            self.notify_queue_changed();
             if conf.sleep > 0 {
                 tokio::time::sleep(Duration::from_millis(conf.sleep)).await;
             }
@@ -407,6 +427,7 @@ impl UserService {
                 })?;
                 db.db_delete_by_id(entry_id).await?;
             }
+            self.notify_queue_changed();
 
             if conf.sleep > 0 {
                 tokio::time::sleep(Duration::from_millis(conf.sleep)).await;
@@ -414,10 +435,136 @@ impl UserService {
         }
         Ok(())
     }
+
+    async fn read_queue_snapshot(
+        &self,
+        storage_mode: StorageMode,
+        limit: Option<usize>,
+        omit_tasks: bool,
+    ) -> Result<proto::TasksSnapshot, CliError> {
+        let time = Some(current_timestamp());
+        match storage_mode {
+            StorageMode::File => {
+                let (settings, _) = self.get_state().await;
+                let path = settings.grpc.filelist;
+                let snap = {
+                    let _file_guard = self.file_lock.lock().await;
+                    run_blocking(move || load_csv_snapshot(&path, limit, omit_tasks)).await?
+                };
+                let tasks = snap
+                    .tasks
+                    .into_iter()
+                    .map(|row| proto::TaskDetails {
+                        key: row.key,
+                        object_name: row.object_name,
+                        task_name: row.task_name,
+                        target_user: row.target_user,
+                        creation_date: row.creation_date,
+                    })
+                    .collect();
+                Ok(proto::TasksSnapshot {
+                    time,
+                    remaining_count: i32::try_from(snap.total_count).unwrap_or(i32::MAX),
+                    source: "file".to_string(),
+                    tasks,
+                })
+            }
+            StorageMode::Database => {
+                let (remaining_count, tasks) = {
+                    let db_guard = self.db.lock().await;
+                    let db = db_guard.as_ref().ok_or_else(|| {
+                        CliError::FailedPrecondition("Database is not initialized".into())
+                    })?;
+                    let count = db.db_count_tasks().await?;
+                    let rows = if omit_tasks || count == 0 {
+                        Vec::new()
+                    } else {
+                        let db_limit = limit.and_then(|n| i32::try_from(n).ok());
+                        db.db_list_tasks(db_limit).await?
+                    };
+                    (count, rows)
+                };
+                let proto_tasks = tasks
+                    .into_iter()
+                    .map(|task| proto::TaskDetails {
+                        key: task.process_instance_task_details_key,
+                        object_name: task.objects_name,
+                        task_name: task.process_definition_tasks_task_name,
+                        target_user: task.process_instance_task_information_target_user,
+                        creation_date: task
+                            .process_instance_task_information_creation_date
+                            .to_rfc3339(),
+                    })
+                    .collect();
+                Ok(proto::TasksSnapshot {
+                    time,
+                    remaining_count,
+                    source: "db".to_string(),
+                    tasks: proto_tasks,
+                })
+            }
+            StorageMode::Direct => Err(CliError::InvalidArgument(
+                "WatchTasks only supports 'file' or 'db' mode".into(),
+            )),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_watch_loop(
+    service: UserService,
+    storage_mode: StorageMode,
+    poll_interval: Duration,
+    limit: Option<usize>,
+    stop_when_empty: bool,
+    omit_tasks: bool,
+    mut change_rx: watch::Receiver<u64>,
+    tx: mpsc::Sender<Result<proto::TasksSnapshot, tonic::Status>>,
+) {
+    let mut last_state: Option<(i32, Vec<proto::TaskDetails>)> = None;
+
+    loop {
+        // Mark the current notification version before reading so mutations during I/O re-trigger.
+        let _ = change_rx.borrow_and_update();
+
+        match service
+            .read_queue_snapshot(storage_mode, limit, omit_tasks)
+            .await
+        {
+            Err(err) => {
+                let _ = tx.send(Err(err.into())).await;
+                break;
+            }
+            Ok(snapshot) => {
+                let current_state = (snapshot.remaining_count, snapshot.tasks.clone());
+                let is_empty = snapshot.remaining_count == 0;
+                if last_state.as_ref() != Some(&current_state) {
+                    last_state = Some(current_state);
+                    if tx.send(Ok(snapshot)).await.is_err() {
+                        break;
+                    }
+                }
+                if stop_when_empty && is_empty {
+                    break;
+                }
+            }
+        }
+
+        tokio::select! {
+            () = tx.closed() => break,
+            res = change_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(poll_interval) => {}
+        }
+    }
 }
 
 #[tonic::async_trait]
 impl User for UserService {
+    type WatchTasksStream = ReceiverStream<Result<proto::TasksSnapshot, tonic::Status>>;
     async fn conf_reload(
         &self,
         _request: tonic::Request<proto::UserRequest>,
@@ -508,6 +655,8 @@ impl User for UserService {
                 CliError::FailedPrecondition("Database is not initialized".into())
             })?;
             let deleted = db.db_delete_all("task").await?;
+            drop(db_guard);
+            self.notify_queue_changed();
             let count = i64::try_from(deleted.len()).unwrap_or(i64::MAX);
             return Ok(tonic::Response::new(proto::UserResponse { result: count }));
         }
@@ -519,6 +668,7 @@ impl User for UserService {
                 .await
                 .map_err(CliError::from)?;
             info!("CSV file '{file}' deleted");
+            self.notify_queue_changed();
         }
 
         Ok(tonic::Response::new(proto::UserResponse { result: 1 }))
@@ -617,11 +767,7 @@ impl User for UserService {
             tasks_written = tasks_written.saturating_add(added);
         }
 
-        let now = Utc::now();
-        let timestamp = Timestamp {
-            seconds: now.timestamp(),
-            nanos: i32::try_from(now.timestamp_subsec_nanos()).unwrap_or(0),
-        };
+        let timestamp = current_timestamp();
 
         let count = self
             .count_stored_tasks(storage_mode, &path, response_tasks.len())
@@ -690,6 +836,57 @@ impl User for UserService {
         Ok(tonic::Response::new(proto::Dictionary {
             pairs: tasks_processed,
         }))
+    }
+
+    async fn watch_tasks(
+        &self,
+        request: tonic::Request<proto::WatchTasksRequest>,
+    ) -> Result<tonic::Response<Self::WatchTasksStream>, tonic::Status> {
+        let req = request.into_inner();
+        if req.limit < 0 {
+            return Err(CliError::InvalidArgument(format!(
+                "limit must be non-negative, got {}",
+                req.limit
+            ))
+            .into());
+        }
+
+        let (settings, _) = self.get_state().await;
+        let storage_mode = StorageMode::from_request(&req.mode, settings.db)?;
+        if storage_mode == StorageMode::Direct {
+            return Err(CliError::InvalidArgument(
+                "WatchTasks only supports 'file' or 'db' mode".into(),
+            )
+            .into());
+        }
+        if storage_mode == StorageMode::Database && self.db.lock().await.is_none() {
+            return Err(CliError::FailedPrecondition(
+                "Database mode requested, but database is not enabled in settings".into(),
+            )
+            .into());
+        }
+
+        let poll_interval = Duration::from_millis(if req.poll_interval_ms == 0 {
+            1000
+        } else {
+            u64::from(req.poll_interval_ms).max(100)
+        });
+        let limit = usize::try_from(req.limit).ok().filter(|&n| n > 0);
+        let change_rx = self.queue_notify.subscribe();
+        let (tx, rx) = mpsc::channel(16);
+
+        tokio::spawn(run_watch_loop(
+            self.clone(),
+            storage_mode,
+            poll_interval,
+            limit,
+            req.stop_when_empty,
+            req.omit_tasks,
+            change_rx,
+            tx,
+        ));
+
+        Ok(tonic::Response::new(ReceiverStream::new(rx)))
     }
 }
 

@@ -13,6 +13,7 @@ reqwest = { version = "0.13.2", default-features = false, features = [
 ] } # reqwest with JSON parsing support
 #axum = {version="0.7.4"}
 tokio = { version = "1.50.0", features = ["full"] }
+tokio-stream = "0.1"
 tracing = "0.1.44" # for our async runtime
 tracing-subscriber = "0.3.23"
 serde = { version = "1.0.228", features = ["derive"] }

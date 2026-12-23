@@ -354,7 +354,42 @@ grpcurl -plaintext -d '{
 
 ---
 
-### 4. Utility Endpoints
+### 4. Monitor Queued Tasks via gRPC Stream (`WatchTasks`)
+
+Open one terminal to watch the queue while `ProvTasksList` or `ProvAction` runs in another:
+
+#### A. Stream CSV Queue Until Empty (`mode: "file"`)
+```bash
+grpcurl -plaintext -d '{
+  "mode": "file",
+  "stop_when_empty": true
+}' localhost:50051 requestsautomation.User/WatchTasks
+```
+
+#### B. Stream SurrealDB Queue (`mode: "db"`)
+Requires `db = true` in `config/default.toml` (or `APP_DB=true`).
+```bash
+grpcurl -plaintext -d '{
+  "mode": "db",
+  "limit": 50,
+  "poll_interval_ms": 1000
+}' localhost:50051 requestsautomation.User/WatchTasks
+```
+
+#### C. Lightweight Count-Only Monitoring (`omit_tasks: true`)
+```bash
+grpcurl -plaintext -d '{
+  "mode": "file",
+  "omit_tasks": true,
+  "poll_interval_ms": 500
+}' localhost:50051 requestsautomation.User/WatchTasks
+```
+
+> **How updates work:** `WatchTasks` immediately emits the current snapshot, pushes updates instantly after in-process mutations (`ProvTasksList`, `ProvAction`, `DbDelete`), and falls back to polling every `poll_interval_ms` (default `1000` ms, minimum `100` ms) to catch external file or database changes. Identical consecutive snapshots are suppressed.
+
+---
+
+### 5. Utility Endpoints
 
 - **Check OIM Endpoint Connectivity (`CheckCon`)**:
   ```bash
